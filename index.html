@@ -1488,7 +1488,7 @@ var AI_WORKERS=[
    'https://study-ai.minamakram504.workers.dev',
   // 'https://study-ai.USER2.workers.dev'
 ];
-var DAILY_CAP=12,CAPKEY='aiCap.v1';
+var DAILY_CAP=30,CAPKEY='aiCap.v1';
 function capDay(){var d=new Date();return d.getFullYear()+'-'+(d.getMonth()+1)+'-'+d.getDate()}
 function capGet(){try{var o=JSON.parse(localStorage.getItem(CAPKEY)||'{}');return o&&o.d===capDay()?(+o.n||0):0}catch(e){return 0}}
 function capInc(){try{localStorage.setItem(CAPKEY,JSON.stringify({d:capDay(),n:capGet()+1}))}catch(e){}}
