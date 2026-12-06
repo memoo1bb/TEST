@@ -714,6 +714,10 @@ html[data-theme="light"] .ai-send{color:#fff}
 .ai-tool svg{width:34px;height:34px;display:block;pointer-events:none;filter:drop-shadow(0 4px 6px rgba(0,0,0,.3))}
 .ai-panel math.mwide{display:inline math;width:auto;max-width:100%;margin:0 .1em;padding:0;vertical-align:middle;overflow-x:auto;overflow-y:hidden}
 .ai-panel .ai-opt math,.ai-panel .ai-qo math{vertical-align:middle;math-style:normal}
+.ai-panel .ai-wait{margin-top:4px;font-size:11.5px;color:var(--mut)}
+.ai-panel .drh{display:flex;gap:8px;direction:ltr;margin-top:10px;font-weight:700;color:var(--accent)}
+.ai-panel .drh small{font-size:12px;font-weight:400;color:var(--mut);direction:rtl}
+.ai-panel .ai-exp,.ai-panel .ai-qs{min-width:0;max-width:100%;overflow-x:auto}
 .ai-panel .ai-qs math{math-style:normal}
 .ai-panel .ai-opt>span{display:block;max-width:100%;overflow-x:auto;overflow-y:hidden;padding:2px 0}
 .ai-panel .ai-qs{max-width:100%;overflow-x:auto;overflow-y:hidden}
@@ -1628,19 +1632,116 @@ function capGet(){try{var o=JSON.parse(localStorage.getItem(CAPKEY)||'{}');retur
 function capInc(){try{localStorage.setItem(CAPKEY,JSON.stringify({d:capDay(),n:capGet()+1}))}catch(e){}}
 function workers(){return AI_WORKERS.filter(function(x){return typeof x==='string'&&/^https?:\/\//i.test(x)})}
 function poolOn(){return mode==='auto'&&navigator.onLine&&workers().length>0&&capGet()<DAILY_CAP}
+var job=0,jobCtl=null,waitNote='',SKEY='aiSrv.v1',SRV={};
+try{SRV=JSON.parse(localStorage.getItem(SKEY)||'{}')||{}}catch(e){SRV={}}
+function srvSave(){try{localStorage.setItem(SKEY,JSON.stringify(SRV))}catch(e){}}
+function srv(u){return SRV[u]||(SRV[u]={ms:0,f:0,until:0})}
+function srvOk(u,ms){var o=srv(u);o.ms=o.ms?Math.round(o.ms*.6+ms*.4):ms;o.f=0;o.until=0;srvSave()}
+/* failures: rest 1 min, then 2, 4, 8 ... up to 30 min */
+function srvBad(u){var o=srv(u);o.f=Math.min(o.f+1,6);o.until=Date.now()+Math.min(30,Math.pow(2,o.f-1))*60000;srvSave()}
+function setWait(t){waitNote=t;var e=document.getElementById('ai-wait');if(e)e.textContent=t}
+function stopJob(){job++;if(jobCtl)jobCtl.abort();jobCtl=null;waitNote=''}
+/* random pick weighted towards fast, healthy servers (unknown ones get a fair chance) */
+function pickSrv(tried){
+  var now=Date.now(),all=workers().filter(function(u){return tried.indexOf(u)<0}),
+      ok=all.filter(function(u){return!(srv(u).until>now)}),
+      pool=ok.length?ok:all.slice().sort(function(a,b){return srv(a).until-srv(b).until}).slice(0,1);
+  if(!pool.length)return null;
+  var w=pool.map(function(u){var o=srv(u);return 1/Math.pow((o.ms||3000)/1000,1.2)/(1+o.f)}),t=w.reduce(function(a,b){return a+b},0)*Math.random();
+  for(var k=0;k<pool.length;k++){t-=w[k];if(t<=0)return pool[k]}
+  return pool[pool.length-1];
+}
+function bestMs(){var m=workers().map(function(u){return srv(u)}).filter(function(o){return o.ms&&!o.f}).map(function(o){return o.ms}).sort(function(a,b){return a-b});return m.length?m[Math.floor(m.length/2)]:0}
 function poolAnswer(text){
-  var msgs=buildMsgs(text,5,550),ws=workers(),i=ws.length,k=0,j,t;
-  while(i>1){j=Math.floor(Math.random()*i);i--;t=ws[i];ws[i]=ws[j];ws[j]=t}
-  function next(){
-    if(k>=ws.length)return Promise.reject(new Error('pool'));
-    var url=ws[k++],ctl=typeof AbortController!=='undefined'?new AbortController():null,
-        tm=setTimeout(function(){if(ctl)ctl.abort()},25000);
-    return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:msgs}),signal:ctl?ctl.signal:undefined})
-      .then(function(r){clearTimeout(tm);if(!r.ok)throw new Error('http '+r.status);return r.json()})
-      .then(function(j){if(!j||typeof j.text!=='string'||!j.text.trim())throw new Error('empty');capInc();return bot(mdLite(j.text),{plain:j.text})})
-      .catch(function(){clearTimeout(tm);return next()});
+  var msgs=buildMsgs(text,5,550),id=++job,tried=[],run=[],t0=Date.now(),done=false,hedge=null,dead=null,
+      med=bestMs(),
+      HEDGE=Math.max(8000,Math.min(10000,med*2.5)),   /* parallel backup after ~8-10 s */
+      LIMIT=Math.max(10000,Math.min(25000,med*6));    /* one server may take at most this */
+  return new Promise(function(resolve,reject){
+    function finish(fn,v){
+      if(done)return;done=true;clearTimeout(hedge);clearTimeout(dead);
+      if(fn===resolve){run.forEach(function(a){if(Date.now()-a.st>=HEDGE){var o=srv(a.url);o.ms=Math.max(o.ms||0,Date.now()-a.st);srvSave()}})}   /* the slow one lost the race: remember it is slow */
+      run.forEach(function(a){a.dropped=true;try{a.ctl&&a.ctl.abort()}catch(e){}});run=[];jobCtl=null;fn(v);
+    }
+    function launch(){
+      if(done||id!==job)return false;
+      if(mode!=='auto'||!navigator.onLine){finish(reject,new Error('off'));return false}
+      var url=pickSrv(tried);
+      if(!url)return false;
+      tried.push(url);
+      var a={url:url,ctl:typeof AbortController!=='undefined'?new AbortController():null,dropped:false,st:Date.now()},st=a.st,tm;
+      run.push(a);
+      tm=setTimeout(function(){if(a.ctl)a.ctl.abort()},LIMIT);
+      fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:msgs}),signal:a.ctl?a.ctl.signal:undefined})
+        .then(function(r){if(!r.ok)throw new Error('http '+r.status);return r.json()})
+        .then(function(j){clearTimeout(tm);if(!j||typeof j.text!=='string'||!j.text.trim())throw new Error('empty');
+          if(a.dropped||done||id!==job)return;
+          srvOk(url,Date.now()-st);capInc();finish(resolve,bot(mdLite(j.text),{plain:j.text}))})
+        .catch(function(e){clearTimeout(tm);
+          if(a.dropped||done||id!==job)return;
+          console.warn('AI worker failed:',url,e&&e.message);srvBad(url);
+          run=run.filter(function(x){return x!==a});
+          if(!launch()&&!run.length)finish(reject,new Error('pool'));   /* fast switch on failure */
+          else setWait('Trying another server…');
+        });
+      return true;
+    }
+    function armHedge(){clearTimeout(hedge);hedge=setTimeout(function(){
+      if(done||id!==job)return;
+      if(launch())setWait('Slow server, asking another one too…');
+      armHedge();
+    },HEDGE)}
+    dead=setTimeout(function(){finish(reject,new Error('timeout'))},90000);
+    jobCtl={abort:function(){done=true;clearTimeout(hedge);clearTimeout(dead);run.forEach(function(a){a.dropped=true;try{a.ctl&&a.ctl.abort()}catch(e){}})}};
+    if(launch())armHedge();else finish(reject,new Error('pool'));
+  });
+}
+/* ---------- hidden progress sent to the AI (never rendered) ---------- */
+function plainText(html){
+  var d=document.createElement('template');d.innerHTML=String(html||'');
+  function walk(n){
+    if(n.nodeType===3)return n.nodeValue;
+    var t=(n.nodeName||'').toLowerCase(),c=[].map.call(n.childNodes,walk);
+    if(t==='svg'||t==='style'||t==='script')return'';
+    if(t==='mfrac')return'('+c[0]+')/('+c[1]+')';
+    if(t==='msup')return c[0]+'^('+c[1]+')';
+    if(t==='msub')return c[0]+'_('+c[1]+')';
+    if(t==='msubsup')return c[0]+'_('+c[1]+')^('+c[2]+')';
+    if(t==='msqrt')return'√('+c.join('')+')';
+    if(t==='mover')return c[1]==='¯'||c[1]==='‾'?'conj('+c[0]+')':c.join('');
+    return c.join('')+(/^(p|div|li|tr|h\d|br)$/.test(t)?' ':'');
   }
-  return next();
+  return walk(d.content).replace(/\s+/g,' ').trim();
+}
+function cut(t,n){return t.length>n?t.slice(0,n)+'…':t}
+var PKEY='aiProg.v1';
+function progLoad(){
+  var o=null;try{o=JSON.parse(localStorage.getItem(PKEY)||'null')}catch(e){}
+  if(!o||typeof o!=='object'||!Array.isArray(o.log))o=progMem;
+  return o;
+}
+var progMem={done:0,right:0,ch:{},log:[]};
+function progSave(o){progMem=o;try{localStorage.setItem(PKEY,JSON.stringify(o))}catch(e){}}
+function progAdd(line){var o=progLoad();o.log.push(line);o.log=o.log.slice(-20);progSave(o)}
+function quizLine(m){
+  var q=m.quiz,L='ABCDEFGH';
+  var line='Quiz question: '+cut(plainText(m.html),200)+' Options: '+q.opts.map(function(o,i){return L.charAt(i)+') '+plainText(o)}).join('; ')+'. ';
+  line+=q.picked===null?'Not answered yet (do not reveal the answer unless asked). Correct option: '+L.charAt(q.a):'Student chose '+L.charAt(q.picked)+', correct is '+L.charAt(q.a)+(q.picked===q.a?' (right).':' (wrong).');
+  return cut(line,500);
+}
+function progQuiz(m){
+  var q=m.quiz,o=progLoad(),ok=q.picked===q.a?1:0,c=o.ch[q.ch]||{done:0,right:0};
+  o.done++;o.right+=ok;c.done++;c.right+=ok;o.ch[q.ch]=c;progSave(o);progAdd(quizLine(m));
+}
+/* only a short summary of this device's record is sent: totals + the latest few steps */
+function progress(){
+  var o=progLoad(),log=o.log.slice(-6),sec=null,last=null;
+  try{sec=secById(location.hash.slice(1))}catch(e){}
+  chat.forEach(function(m){if(m.quiz)last=m});
+  if(last&&last.quiz.picked===null)log.push(quizLine(last));
+  while(log.join('\n').length>1500&&log.length>1)log.shift();
+  var chs=Object.keys(o.ch).map(function(k){return'chapter '+k+': '+o.ch[k].right+'/'+o.ch[k].done}).join(', ');
+  return(sec?'The student is viewing the section: '+sec.en+'.\n':'')+(o.done?'Quiz score so far: '+o.right+' of '+o.done+' correct ('+chs+').\n':'')+(log.join('\n')||'No earlier activity.');
 }
 function offFallback(text,note){
   var o;try{o=offlineAnswer(text)}catch(e){o=bot('<p>'+'Something went wrong while searching. Please try again.'+'</p>')}
@@ -1749,18 +1850,19 @@ function offlineAnswer(text){
 function buildMsgs(text,n,lim){
   var r=retrieve(text,n),ctx=r.items.map(function(x){var c=x.c;return'['+(c.kind==='q'?'Question':c.sec.en)+(c.title?' - '+c.title:'')+'] '+c.text.slice(0,lim)}).join('\n');
   var sys='You are a friendly study assistant for a student preparing for the Math 0 final (chapters: '+SECS.filter(function(s){return /^\d$/.test(s.ch)}).map(function(s){return s.en}).join(', ')+'). Always answer in clear, simple English, even if the question is in Arabic. Add Arabic only if the student explicitly asks for it. Be concise, show solution steps and examples when helpful. Rely first on the file excerpts below; if the question is outside them, answer from general knowledge and say it is outside the file. Use **bold** and simple lists.\nFile excerpts:\n'+(ctx||'(no matching excerpt)');
-  var hist=chat.filter(function(m){return m.role==='user'||m.plain}).slice(-6,-1).map(function(m){return{role:m.role==='user'?'user':'assistant',content:m.role==='user'?m.text:m.plain}});
+  var hist=chat.slice(0,-1).filter(function(m){return m.role==='user'||m.plain}).slice(-6).map(function(m){return{role:m.role==='user'?'user':'assistant',content:m.role==='user'?m.text:cut(m.plain,900)}});
+  sys+='\n\nSession progress so far (private context: continue from here, do not quote or mention this block):\n'+progress();
   return [{role:'system',content:sys}].concat(hist,[{role:'user',content:text}]);
 }
 function send(text){
   text=String(text||'').trim();if(!text||typing)return;
-  chat.push({role:'user',text:text});typing=true;render();
+  chat.push({role:'user',text:text});typing=true;waitNote='Waiting for a reply\u2026';render();var turn=chat;
   var reply=null,p;
   try{reply=localIntent(text)}catch(e){reply=null}
   if(reply)p=new Promise(function(r){setTimeout(function(){r(reply)},250)});
-  else if(poolOn())p=poolAnswer(text).catch(function(){return offFallback(text,'Couldn\'t reach the online AI. Here is an answer from the file:')});
+  else if(poolOn())p=poolAnswer(text).catch(function(){return offFallback(text,'All online servers failed. Here is an answer from the file:')});
   else p=new Promise(function(r){setTimeout(function(){var o;try{o=offlineAnswer(text)}catch(e){o=bot('<p>Something went wrong while searching. Please try again.</p>')}if(workers().length&&mode==='auto'&&navigator.onLine&&capGet()>=DAILY_CAP)o.html='<p style="color:var(--mut);font-size:12.5px">Daily online AI limit reached on this device. Here is an answer from the file:</p>'+(o.html||'');r(o)},30)});
-  p.then(function(m){typing=false;chat.push(m);render();status()});
+  p.then(function(m){if(turn!==chat)return;progAdd('Student: '+cut(text,200));progAdd('Assistant: '+cut(plainText(m.plain||m.html),250));typing=false;chat.push(m);render();status()});
 }
 
 /* ---------- UI ---------- */
@@ -1773,7 +1875,7 @@ pn.innerHTML='<div class="ai-gr" id="ai-gr" aria-hidden="true"></div><div class=
   +'<button type="button" class="ai-ib ai-x" id="ai-x" aria-label="Close" title="Close"></button></div>'
  +'<div class="ai-st" id="ai-st"><span class="ai-sw" dir="ltr"><span class="ai-swl">ONLINE</span><span class="ai-seg" role="group" aria-label="Online AI"><button type="button" class="off" data-mode="offline">OFF</button><button type="button" class="on" data-mode="auto">ON</button></span></span><span class="ai-mt" id="ai-mt" dir="ltr"></span></div>'
   +'<div class="ai-msgs" id="ai-msgs" aria-live="polite"></div><div class="ai-sugg" id="ai-sugg"></div><div class="ai-sb off" id="ai-sb" aria-hidden="true"><span class="ai-sbt"></span></div>'
- +'<form class="ai-form" id="ai-form" autocomplete="off"><div class="ai-box"><span class="ai-bg"></span><textarea class="ai-in" id="ai-in" rows="1" dir="auto" placeholder="Ask anything about the course…" aria-label="Message"></textarea><button type="submit" class="ai-send" id="ai-send" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4.5l15 7.5-15 7.5 2.6-7.5z"/><path d="M6.6 12H13"/><path class="sp" d="M20 3.2l.7 1.7 1.7.7-1.7.7-.7 1.7-.7-1.7-1.7-.7 1.7-.7z" stroke-width="0"/></svg></button></div></form><div class="ai-ft"><span class="ai-rz l" data-d="l" title="Resize"></span><span class="ai-rz c" data-d="c" title="Height"></span><span class="ai-rz r" data-d="r" title="Resize"></span></div><span class="ai-rz ai-ed el" data-d="el" title="Width"></span><span class="ai-rz ai-ed er" data-d="er" title="Width"></span>';
+ +'<form class="ai-form" id="ai-form" autocomplete="off"><div class="ai-box"><span class="ai-bg"></span><textarea class="ai-in" id="ai-in" rows="1" dir="auto" enterkeyhint="send" placeholder="Ask anything about the course…" aria-label="Message"></textarea><button type="submit" class="ai-send" id="ai-send" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4.5l15 7.5-15 7.5 2.6-7.5z"/><path d="M6.6 12H13"/><path class="sp" d="M20 3.2l.7 1.7 1.7.7-1.7.7-.7 1.7-.7-1.7-1.7-.7 1.7-.7z" stroke-width="0"/></svg></button></div></form><div class="ai-ft"><span class="ai-rz l" data-d="l" title="Resize"></span><span class="ai-rz c" data-d="c" title="Height"></span><span class="ai-rz r" data-d="r" title="Resize"></span></div><span class="ai-rz ai-ed el" data-d="el" title="Width"></span><span class="ai-rz ai-ed er" data-d="er" title="Width"></span>';
 B.appendChild(pn);
 var zp=D.createElement('div');zp.id='ai-zp';zp.className='ai-zp';zp.innerHTML='<input type="range" id="ai-zr" min="50" max="150" step="5" value="100" aria-label="Size"><span id="ai-zn">100%</span><button type="button" id="ai-zrs" class="ai-zc" title="Reset size \u2014 \u0627\u0644\u062d\u062c\u0645 \u0627\u0644\u0637\u0628\u064a\u0639\u064a" aria-label="Reset size"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.65-3.7"/><path d="M13.2 2.4v3h-3"/></svg></button>';B.appendChild(zp);
 var msgsEl=$('#ai-msgs'),inEl=$('#ai-in');
@@ -1802,7 +1904,7 @@ function render(keep){
     }
     if(m.actions&&m.actions.length)h+='<div class="ai-acts">'+m.actions.map(function(a){return'<button type="button" class="ai-pill" data-act="'+a.act+'"'+Object.keys(a.d||{}).map(function(k){return' data-'+k+'="'+esc(a.d[k])+'"'}).join('')+'>'+esc(a.l)+'</button>'}).join('')+'</div>';
     return'<div class="ai-m b"><div class="ai-bub">'+h+'</div></div>';
-  }).join('')+(typing?'<div class="ai-m b"><div class="ai-bub"><span class="ai-typing"><i></i><i></i><i></i></span></div></div>':'');
+  }).join('')+(typing?'<div class="ai-m b"><div class="ai-bub"><span class="ai-typing"><i></i><i></i><i></i></span><div class="ai-wait" id="ai-wait" dir="ltr">'+esc(waitNote)+'</div></div></div>':'');
   msgsEl.scrollTop=keep?st:msgsEl.scrollHeight;
   $('#ai-sugg').innerHTML=suggestions().map(function(q){return'<button type="button" data-act="chip" data-q="'+esc(q)+'" data-rtl="1">'+esc(q)+'</button>'}).join('');
 }
@@ -1817,12 +1919,13 @@ pn.addEventListener('click',function(e){
   var el=e.target.closest('[data-act],#ai-x,#ai-fs,#ai-clear,[data-mode]');if(!el)return;
   if(el.id==='ai-x'){close();return}
   if(el.id==='ai-fs'){setFs(!fs);return}
-  if(el.id==='ai-clear'){reset();winReset();render();return}
-  if(el.dataset.mode){mode=el.dataset.mode;try{localStorage.setItem(MKEY,mode)}catch(_){}status();return}
+  if(el.id==='ai-clear'){stopJob();typing=false;reset();winReset();render();return}
+  if(el.dataset.mode){mode=el.dataset.mode;try{localStorage.setItem(MKEY,mode)}catch(_){}status();
+    if(mode==='offline'&&typing&&jobCtl){var last=chat[chat.length-1];stopJob();typing=false;if(last&&last.role==='user')chat.push(offFallback(last.text));render()}return}
   var d=el.dataset;
   switch(d.act){
     case'chip':send(d.q);break;
-    case'cq':{var q=chat[+d.m].quiz;if(q.picked===null){q.picked=+d.i;render(1)}break}
+    case'cq':{var q=chat[+d.m].quiz;if(q.picked===null){q.picked=+d.i;progQuiz(chat[+d.m]);render(1)}break}
     case'sumSec':chat.push(sectionSummary(d.id));render();break;
     case'quizSec':{var s=secById(d.id);chat.push(quizMsg(s&&/^\d$/.test(s.ch)?s.ch:null));render();break}
     case'openSec':go(d.id);break;
@@ -1831,8 +1934,14 @@ pn.addEventListener('click',function(e){
 });
 function grow(){inEl.style.height='auto';inEl.style.height=Math.min(120,inEl.scrollHeight)+'px'}
 inEl.addEventListener('input',grow);
+/* phone keyboards often report Enter only as a line break */
+var shiftDown=false;
+inEl.addEventListener('keydown',function(e){shiftDown=e.shiftKey});
+inEl.addEventListener('keyup',function(e){shiftDown=e.shiftKey});
+inEl.addEventListener('blur',function(){shiftDown=false});
+inEl.addEventListener('beforeinput',function(e){if(e.inputType==='insertLineBreak'&&!shiftDown){e.preventDefault();$('#ai-form').requestSubmit?$('#ai-form').requestSubmit():$('#ai-send').click()}});
 inEl.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();var f=$('#ai-form');f.requestSubmit?f.requestSubmit():$('#ai-send').click()}});
-$('#ai-form').addEventListener('submit',function(e){e.preventDefault();var v=inEl.value;inEl.value='';grow();send(v)});
+$('#ai-form').addEventListener('submit',function(e){e.preventDefault();if(typing)return;var v=inEl.value;inEl.value='';grow();send(v)});
 addEventListener('online',status);addEventListener('offline',status);
 function isOpen(){return pn.classList.contains('open')}
 var AKEY='aiWin.v1',win={w:0,h:0,x:null,y:null},fs=false,curSide='r';
