@@ -1656,7 +1656,7 @@ function poolAnswer(text){
   var msgs=buildMsgs(text,5,550),id=++job,tried=[],run=[],t0=Date.now(),done=false,hedge=null,dead=null,
       med=bestMs(),
       HEDGE=Math.max(8000,Math.min(10000,med*2.5)),   /* parallel backup after ~8-10 s */
-      LIMIT=Math.max(10000,Math.min(25000,med*6));    /* one server may take at most this */
+      LIMIT=Math.max(25000,Math.min(40000,med*4));    /* one server may take at most this */
   return new Promise(function(resolve,reject){
     function finish(fn,v){
       if(done)return;done=true;clearTimeout(hedge);clearTimeout(dead);
@@ -1679,7 +1679,8 @@ function poolAnswer(text){
           srvOk(url,Date.now()-st);capInc();finish(resolve,bot(mdLite(j.text),{plain:j.text}))})
         .catch(function(e){clearTimeout(tm);
           if(a.dropped||done||id!==job)return;
-          console.warn('AI worker failed:',url,e&&e.message);srvBad(url);
+          console.warn('AI worker failed:',url,e&&e.message);
+          if(e&&e.name==='AbortError'){var so=srv(url);so.ms=Math.max(so.ms||0,LIMIT);so.until=Date.now()+30000;srvSave()}else srvBad(url);
           run=run.filter(function(x){return x!==a});
           if(!launch()&&!run.length)finish(reject,new Error('pool'));   /* fast switch on failure */
           else setWait('Trying another server…');
